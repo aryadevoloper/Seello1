@@ -1,149 +1,101 @@
 const express = require('express');
-const multer = require('multer');
-const AdmZip = require('adm-zip');
+const session = require('express-session');
+const helmet = require('helmet');
+const bcrypt = require('bcryptjs');
+const QRCode = require('qrcode');
 const fs = require('fs');
 const path = require('path');
-const os = require('os');
 const crypto = require('crypto');
-const { execFile } = require('child_process');
-const { promisify } = require('util');
+const config = require('./config');
 
-const execFileAsync = promisify(execFile);
 const app = express();
-const PORT = process.env.PORT || 3000;
-const FLUTTER = process.env.FLUTTER_BIN || 'flutter';
-const ROOT = path.join(os.tmpdir(), 'dart-viewer-projects');
-fs.mkdirSync(ROOT, { recursive: true });
-
-app.use(express.json({ limit: '1mb' }));
-app.use(express.static(path.join(__dirname, 'public')));
-
-const upload = multer({
-  dest: path.join(os.tmpdir(), 'dart-viewer-uploads'),
-  limits: { fileSize: 100 * 1024 * 1024, files: 1 }
-});
-
-const projects = new Map();
-const safeId = id => /^[a-f0-9-]{36}$/.test(id || '');
-function projectDir(id) {
-  if (!safeId(id) || !projects.has(id)) throw new Error('Project tidak ditemukan.');
-  return projects.get(id);
+const DB = path.join(__dirname, 'database');
+for (const f of ['users.json','transactions.json','withdrawals.json','ledger.json']) {
+  const p = path.join(DB, f);
+  if (!fs.existsSync(p)) fs.writeFileSync(p, '[]');
 }
-function inside(root, target) {
-  const rel = path.relative(root, target);
-  return rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+function read(name) { return JSON.parse(fs.readFileSync(path.join(DB,name),'utf8')); }
+function write(name, data) {
+  const target = path.join(DB,name), temp = target+'.tmp';
+  fs.writeFileSync(temp, JSON.stringify(data,null,2));
+  fs.renameSync(temp,target);
 }
-function run(command, args, cwd, timeout = 120000) {
-  return execFileAsync(command, args, {
-    cwd, timeout, maxBuffer: 8 * 1024 * 1024,
-    env: { ...process.env, CI: 'true', PUB_ENVIRONMENT: 'dart_viewer' }
-  });
+function id() { return crypto.randomUUID(); }
+function addLedger(userId, type, amount, ref, note) {
+  const rows=read('ledger.json');
+  if (rows.some(x=>x.ref===ref)) return false;
+  rows.push({id:id(),userId,type,amount,ref,note,createdAt:new Date().toISOString()});
+  write('ledger.json',rows); return true;
 }
-async function walk(dir, root = dir, out = []) {
-  for (const ent of await fs.promises.readdir(dir, { withFileTypes: true })) {
-    if (['.git', '.dart_tool', 'build', '.idea', '.gradle'].includes(ent.name)) continue;
-    const full = path.join(dir, ent.name);
-    if (ent.isDirectory()) await walk(full, root, out);
-    else if (ent.isFile() && ent.name.endsWith('.dart')) {
-      out.push({ path: path.relative(root, full).split(path.sep).join('/'), size: (await fs.promises.stat(full)).size });
-    }
-  }
-  return out;
-}
+app.use(helmet({contentSecurityPolicy:false}));
+app.use(express.json({limit:'1mb'}));
+app.use(session({secret:config.SESSION_SECRET,resave:false,saveUninitialized:false,cookie:{httpOnly:true,sameSite:'lax',secure:process.env.NODE_ENV==='production',maxAge:86400000}}));
+app.use(express.static(path.join(__dirname,'public')));
+function auth(req,res,next){if(!req.session.userId)return res.status(401).json({error:'Silakan login.'});next();}
+function admin(req,res,next){if(req.headers['x-admin-key']!==config.ADMIN_KEY)return res.status(401).json({error:'Admin key salah.'});next();}
 
-app.post('/api/upload', upload.single('project'), async (req, res) => {
-  let temp;
-  try {
-    if (!req.file || !req.file.originalname.toLowerCase().endsWith('.zip')) {
-      return res.status(400).json({ error: 'Upload file ZIP project Flutter.' });
-    }
-    const id = crypto.randomUUID();
-    temp = path.join(ROOT, id);
-    fs.mkdirSync(temp, { recursive: true });
-    // Extract ZIP with JavaScript; no system `unzip` executable is required.
-    const archive = new AdmZip(req.file.path);
-    const entries = archive.getEntries();
-    if (entries.length > 15000) throw new Error('ZIP berisi terlalu banyak file (maksimal 15.000).');
-    for (const entry of entries) {
-      const entryName = entry.entryName.replace(/\\\\/g, '/');
-      const normalized = path.posix.normalize(entryName);
-      if (entryName.startsWith('/') || normalized === '..' || normalized.startsWith('../') || /^[a-zA-Z]:/.test(entryName)) {
-        throw new Error('ZIP berisi jalur file yang tidak aman.');
-      }
-    }
-    archive.extractAllTo(temp, true);
-    let root = temp;
-    // Handle ZIP with one enclosing project folder.
-    const top = await fs.promises.readdir(temp, { withFileTypes: true });
-    if (!fs.existsSync(path.join(root, 'pubspec.yaml')) && top.length === 1 && top[0].isDirectory()) {
-      root = path.join(temp, top[0].name);
-    }
-    if (!fs.existsSync(path.join(root, 'pubspec.yaml'))) {
-      throw new Error('pubspec.yaml tidak ditemukan. Upload ZIP dari root project Flutter.');
-    }
-    projects.set(id, root);
-    const dartFiles = await walk(root);
-    res.json({ id, files: dartFiles, count: dartFiles.length });
-  } catch (e) {
-    if (temp) fs.promises.rm(temp, { recursive: true, force: true }).catch(() => {});
-    res.status(400).json({ error: e.message || 'Gagal memproses ZIP.' });
-  } finally {
-    if (req.file) fs.promises.rm(req.file.path, { force: true }).catch(() => {});
-  }
+app.get('/api/config',(req,res)=>res.json({name:config.SERVICE_NAME,demo:config.DEMO_MODE}));
+app.post('/api/register',async(req,res)=>{
+  const username=String(req.body.username||'').trim().toLowerCase(), pin=String(req.body.pin||'');
+  if(!/^[a-z0-9_]{3,20}$/.test(username)||!/^\d{6}$/.test(pin)) return res.status(400).json({error:'Username 3-20 karakter (huruf/angka/_), PIN harus 6 digit.'});
+  const users=read('users.json'); if(users.some(u=>u.username===username))return res.status(409).json({error:'Username sudah dipakai.'});
+  const user={id:id(),username,pinHash:await bcrypt.hash(pin,12),balance:0,createdAt:new Date().toISOString()};
+  users.push(user);write('users.json',users);req.session.userId=user.id;
+  res.json({ok:true,user:{username,balance:0}});
+});
+app.post('/api/login',async(req,res)=>{
+  const username=String(req.body.username||'').trim().toLowerCase(),pin=String(req.body.pin||'');
+  const user=read('users.json').find(u=>u.username===username);
+  if(!user||!(await bcrypt.compare(pin,user.pinHash)))return res.status(401).json({error:'Username atau PIN salah.'});
+  req.session.userId=user.id;res.json({ok:true,user:{username,balance:user.balance}});
+});
+app.post('/api/logout',(req,res)=>req.session.destroy(()=>res.json({ok:true})));
+app.get('/api/me',auth,(req,res)=>{
+  const u=read('users.json').find(x=>x.id===req.session.userId);if(!u)return res.status(401).json({error:'Akun tidak ditemukan.'});
+  res.json({username:u.username,balance:u.balance,transactions:read('transactions.json').filter(t=>t.userId===u.id).slice(-30).reverse()});
+});
+app.post('/api/deposit/qr',auth,async(req,res)=>{
+  const amount=Number(req.body.amount);
+  if(!Number.isInteger(amount)||amount<10000||amount>10000000)return res.status(400).json({error:'Nominal Rp10.000–Rp10.000.000.'});
+  if(!config.DEMO_MODE)return res.status(501).json({error:'Integrasi QRIS live belum dikonfigurasi. Isi config dan webhook provider terlebih dahulu.'});
+  const tx={id:id(),userId:req.session.userId,type:'deposit',amount,status:'PENDING_DEMO',createdAt:new Date().toISOString()};
+  const txs=read('transactions.json');txs.push(tx);write('transactions.json',txs);
+  const qr=await QRCode.toDataURL('QPAY-DEMO-NOT-A-REAL-PAYMENT:'+tx.id);
+  res.json({transaction:tx,qr,note:'QR DEMO — bukan QRIS dan tidak menerima transfer.'});
+});
+app.post('/api/demo/pay/:id',auth,(req,res)=>{
+  if(!config.DEMO_MODE)return res.status(403).json({error:'Mode demo nonaktif.'});
+  const txs=read('transactions.json'),tx=txs.find(x=>x.id===req.params.id&&x.userId===req.session.userId);
+  if(!tx||tx.status!=='PENDING_DEMO')return res.status(404).json({error:'Transaksi tidak ditemukan/selesai.'});
+  const users=read('users.json'),u=users.find(x=>x.id===tx.userId);if(!u)return res.status(404).json({error:'User tidak ditemukan.'});
+  const ref='demo:'+tx.id;if(!addLedger(u.id,'credit',tx.amount,ref,'Simulasi deposit'))return res.status(409).json({error:'Sudah diproses.'});
+  u.balance+=tx.amount;tx.status='PAID_DEMO';tx.paidAt=new Date().toISOString();write('users.json',users);write('transactions.json',txs);
+  res.json({ok:true,balance:u.balance});
+});
+app.post('/api/withdraw',auth,(req,res)=>{
+  const amount=Number(req.body.amount);if(!Number.isInteger(amount)||amount<10000)return res.status(400).json({error:'Minimal WD Rp10.000.'});
+  const users=read('users.json'),u=users.find(x=>x.id===req.session.userId);if(!u||u.balance<amount)return res.status(400).json({error:'Saldo tidak cukup.'});
+  u.balance-=amount;write('users.json',users);
+  const w={id:id(),userId:u.id,amount,status:'PENDING',createdAt:new Date().toISOString()};
+  const ws=read('withdrawals.json');ws.push(w);write('withdrawals.json',ws);addLedger(u.id,'debit',amount,'wd:'+w.id,'Permintaan penarikan');
+  res.json({ok:true,withdrawal:w,balance:u.balance});
+});
+app.get('/admin.html',(req,res)=>res.sendFile(path.join(__dirname,'public','admin.html')));
+app.get('/api/admin/overview',admin,(req,res)=>res.json({users:read('users.json').map(({pinHash,...u})=>u),transactions:read('transactions.json'),withdrawals:read('withdrawals.json')}));
+app.post('/api/admin/withdraw/:id/:action',admin,(req,res)=>{
+  if(!['approve','reject'].includes(req.params.action))return res.status(400).json({error:'Aksi tidak valid.'});
+  const ws=read('withdrawals.json'),w=ws.find(x=>x.id===req.params.id&&x.status==='PENDING');if(!w)return res.status(404).json({error:'WD tidak ditemukan.'});
+  w.status=req.params.action==='approve'?'APPROVED':'REJECTED';w.updatedAt=new Date().toISOString();
+  if(w.status==='REJECTED'){const us=read('users.json'),u=us.find(x=>x.id===w.userId);u.balance+=w.amount;write('users.json',us);addLedger(u.id,'credit',w.amount,'wd-refund:'+w.id,'Refund WD ditolak');}
+  write('withdrawals.json',ws);res.json({ok:true});
 });
 
-app.get('/api/:id/files', async (req, res) => {
-  try { res.json({ files: await walk(projectDir(req.params.id)) }); }
-  catch (e) { res.status(404).json({ error: e.message }); }
+// Endpoint webhook contoh. Verifikasi signature/token dan pemetaan event wajib disesuaikan
+// dengan dokumentasi provider sebelum DEMO_MODE=false.
+app.post('/api/webhooks/xendit',(req,res)=>{
+  const token=req.headers['x-callback-token'];
+  if(!config.XENDIT_WEBHOOK_TOKEN||token!==config.XENDIT_WEBHOOK_TOKEN)return res.status(401).send('Invalid callback token');
+  if(config.DEMO_MODE)return res.status(200).json({received:true,demo:true});
+  return res.status(501).json({error:'Webhook handler live belum diaktifkan.'});
 });
-
-app.get('/api/:id/file', async (req, res) => {
-  try {
-    const root = projectDir(req.params.id);
-    const rel = String(req.query.path || '');
-    const full = path.resolve(root, rel);
-    if (!inside(root, full) || !full.endsWith('.dart')) return res.status(400).json({ error: 'Path file tidak valid.' });
-    const stat = await fs.promises.stat(full);
-    if (stat.size > 1024 * 1024) return res.status(413).json({ error: 'File terlalu besar untuk ditampilkan (maksimal 1 MB).' });
-    res.json({ path: rel, content: await fs.promises.readFile(full, 'utf8') });
-  } catch (e) { res.status(404).json({ error: e.message || 'File tidak ditemukan.' }); }
-});
-
-app.post('/api/:id/analyze', async (req, res) => {
-  try {
-    const root = projectDir(req.params.id);
-    await run(FLUTTER, ['pub', 'get', '--no-example'], root, 180000);
-    const result = await run(FLUTTER, ['analyze', '--no-pub'], root, 180000).catch(e => ({
-      stdout: e.stdout || '', stderr: e.stderr || '', code: e.code || 1
-    }));
-    res.json({ output: [result.stdout, result.stderr].filter(Boolean).join('\n').trim(), exitCode: result.code || 0 });
-  } catch (e) {
-    res.status(500).json({ error: (e.stderr || e.message || 'Analisis gagal.').toString().slice(0, 12000) });
-  }
-});
-
-app.post('/api/:id/preview', async (req, res) => {
-  try {
-    const root = projectDir(req.params.id);
-    await run(FLUTTER, ['pub', 'get', '--no-example'], root, 180000);
-    await run(FLUTTER, ['build', 'web', '--release'], root, 300000);
-    const buildDir = path.join(root, 'build', 'web');
-    if (!fs.existsSync(path.join(buildDir, 'index.html'))) throw new Error('Build selesai tetapi index.html tidak ditemukan.');
-    res.json({ url: `/preview/${req.params.id}/index.html` });
-  } catch (e) {
-    res.status(500).json({ error: (e.stderr || e.message || 'Preview build gagal.').toString().slice(0, 12000) });
-  }
-});
-
-app.use('/preview/:id', (req, res, next) => {
-  try {
-    const root = projectDir(req.params.id);
-    const buildDir = path.join(root, 'build', 'web');
-    const requested = path.resolve(buildDir, '.' + req.path);
-    if (requested !== buildDir && !inside(buildDir, requested)) return res.sendStatus(403);
-    express.static(buildDir, { index: 'index.html' })(req, res, next);
-  } catch { res.sendStatus(404); }
-});
-
-app.get('/health', (_, res) => res.json({ ok: true }));
-app.listen(PORT, '0.0.0.0', () => console.log(`DartViewer running on 0.0.0.0:${PORT}`));
+app.listen(config.PORT,()=>console.log(`QPay running on port ${config.PORT} | DEMO_MODE=${config.DEMO_MODE}`));
