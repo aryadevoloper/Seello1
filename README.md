@@ -1,24 +1,34 @@
-# DartViewer — Replit Edition
+# QPay — Node.js + JSON
 
-Workspace ringan untuk membuka project Flutter: upload ZIP, jelajahi file `.dart`, jalankan `flutter analyze`, dan buat preview Flutter Web. UI memakai tema terang yang clean dan responsif.
+## Login awal
+Belum ada akun bawaan. Buka `http://IP-SERVER:3000`, pilih **Daftar**, isi username 3–20 karakter dan PIN 6 digit. Setelah daftar otomatis login. Untuk admin buka `/admin.html` dan masukkan `ADMIN_KEY` dari `.env`.
 
-## Menjalankan di Replit
-1. Buat Repl baru dengan template **Node.js**.
-2. Upload ZIP ini ke Replit, lalu extract seluruh isi ZIP ke root project (pastikan `server.js`, `.replit`, `replit.nix`, dan folder `public` berada di root).
-3. Tekan **Run**. Script `start.sh` akan memasang Flutter SDK stable dan menyiapkan Flutter Web saat pertama kali dijalankan. Proses pertama dapat memakan waktu dan ruang penyimpanan.
-4. Setelah log `DartViewer running...` muncul, buka tab Webview.
+## Instalasi
+1. Upload folder QPay ke server.
+2. Jalankan `npm install`.
+3. Salin `.env.example` menjadi `.env`.
+4. Ubah `SESSION_SECRET` dan `ADMIN_KEY` menjadi nilai acak yang kuat.
+5. Jalankan `npm start`.
+6. Buka port yang dipakai server (default 3000).
 
-## Fitur
-- Upload satu project Flutter dalam format ZIP (maksimum 100 MB).
-- Ekstraksi ZIP menggunakan JavaScript, bukan perintah sistem `unzip`.
-- Daftar dan pembacaan file Dart.
-- `flutter pub get` + `flutter analyze`.
-- `flutter build web --release` dan preview di dalam workspace.
-- API health check di `/health`.
+## File konfigurasi
+Ubah API provider di `config.js` atau `.env`. Secret key hanya di backend, jangan di `public/`.
 
-## Catatan
-- Upload ZIP harus berisi `pubspec.yaml` di root, atau satu folder project yang membungkusnya.
-- Preview hanya untuk project yang mendukung Flutter Web. Plugin Android/iOS/native tertentu mungkin tidak kompatibel.
-- Build Flutter Web membutuhkan resource CPU, RAM, dan disk yang cukup. Batas Replit/deployment dapat berbeda menurut paket dan dapat membatasi proses build yang besar.
-- Project yang diupload disimpan sementara pada disk runtime; jangan menganggapnya sebagai penyimpanan permanen. Hindari mengunggah kode atau rahasia sensitif ke Repl publik.
-- Flutter SDK diunduh pertama kali saat Run; jangan hentikan proses sebelum instalasi selesai.
+## Status pembayaran
+`DEMO_MODE=true` adalah default. QR yang ditampilkan hanya QR demo dan **tidak dapat menerima uang**. Tombol simulasi hanya untuk mengetes alur saldo. Jangan matikan demo mode sebelum membuat invoice QRIS sungguhan, memverifikasi webhook provider, menguji idempotensi, dan menyelesaikan persetujuan merchant/platform.
+
+## Integrasi API sungguhan
+Untuk Xendit, buat akun merchant/platform dan selesaikan verifikasi yang diminta provider. Setelah disetujui:
+- simpan secret key di `.env` pada server;
+- buat QR code/invoice lewat endpoint backend provider;
+- simpan `provider_reference` dan nominal pada transaksi lokal;
+- set webhook URL ke `https://domain-kamu/api/webhooks/xendit`;
+- validasi callback token/signature sesuai dokumentasi Xendit;
+- hanya ubah transaksi `PENDING` menjadi `PAID` setelah event pembayaran terverifikasi;
+- proses kredit saldo secara atomik dan idempotent (satu event hanya boleh mengkredit sekali);
+- uji juga pembayaran gagal, kedaluwarsa, duplikat, refund, dan rekonsiliasi.
+
+Webhook pada starter ini sengaja belum mengkredit saldo live. Minta implementasi handler berdasarkan produk/API dan skema webhook yang benar-benar diaktifkan pada akunmu. Jangan menaruh API key di frontend.
+
+## Catatan penting
+File JSON cocok untuk prototipe/traffic kecil pada satu proses Node. Untuk uang sungguhan, beberapa proses/instance bisa menyebabkan race condition dan file korup. Gunakan satu instance, backup berkala, file permission ketat, HTTPS, rate limiting, CSRF/origin protection, audit log, dan rencana migrasi database sebelum produksi.
