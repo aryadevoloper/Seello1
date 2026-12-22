@@ -1,5 +1,0 @@
-node_modules/
-.local/
-.dart_tool/
-build/
-*.log
