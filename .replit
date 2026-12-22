@@ -1,6 +1,0 @@
-run = "bash start.sh"
-entrypoint = "server.js"
-
-[deployment]
-run = ["bash", "start.sh"]
-deploymentTarget = "cloudrun"
